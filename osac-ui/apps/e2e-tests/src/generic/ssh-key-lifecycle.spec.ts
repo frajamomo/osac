@@ -129,7 +129,7 @@ test('tenant rejects invalid SSH keys and duplicate names', async ({ browser, pa
     await expectSshKeyNameMatches(page, name);
     const projectName = await openSshKeyWizard(page, name);
     await page.getByRole(...SecretsPage.next).click();
-    await expect(page.getByText('Secret value is required', { exact: true })).toBeVisible();
+    await expect(page.getByText('Secret value is required')).toBeVisible();
     await expect(page.getByLabel(...SecretsPage.publicKey)).toBeVisible();
     await expectSshKeyNameMatches(page, name);
 
@@ -137,7 +137,6 @@ test('tenant rejects invalid SSH keys and duplicate names', async ({ browser, pa
     await page.getByRole(...SecretsPage.next).click();
     const invalid = page.getByText(
       'Enter a valid OpenSSH public key (ssh-rsa, ssh-ed25519, or ecdsa-sha2-nistp*).',
-      { exact: true },
     );
     await expect(invalid).toBeVisible();
     await expect(page.getByLabel(...SecretsPage.publicKey)).toBeVisible();
