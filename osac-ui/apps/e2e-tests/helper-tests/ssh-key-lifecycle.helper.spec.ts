@@ -1,6 +1,9 @@
 import { type Page, expect, test } from '@playwright/test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import {
   type SshKeyIdentity,
@@ -194,10 +197,17 @@ test('creates through Enter value, persists identity, and deletes through the UI
       <label>Name<input id="name"></label><button id="next">Next</button>
       <section id="type" hidden><button aria-label="Secret type" onclick="document.getElementById('types').hidden=false">Select a secret type</button>
       <div id="types" hidden><button role="option" onclick="this.parentElement.hidden=true;document.getElementById('value').hidden=false"><span>SSH public key</span><span>OpenSSH public key for VM access</span></button></div></section>
-      <section id="value" hidden><label><input type="radio">Enter value</label><textarea aria-label="SSH public key"></textarea></section>
+      <section id="value" hidden><label><input type="radio" name="mode">Enter value</label><label><input type="radio" name="mode">Upload file</label>
+      <textarea aria-label="SSH public key"></textarea><input type="file" id="upload" hidden>
+      <button onclick="document.getElementById('upload').click()">Choose file</button><input aria-label="Selected secret file" readonly></section>
       <section id="review" hidden><dl aria-label="Review"><dd>${owned.name}</dd><dd id="review-type"></dd></dl>
       <button id="create">Create</button></section><script>
         let step = 0;
+        document.getElementById('upload').onchange = async (event) => {
+          const file = event.target.files[0];
+          document.querySelector('textarea').value = await file.text();
+          document.querySelector('[aria-label="Selected secret file"]').value = file.name;
+        };
         document.getElementById('next').onclick = () => {
           step++;
           document.getElementById('type').hidden = step !== 1;
@@ -248,6 +258,40 @@ test('creates through Enter value, persists identity, and deletes through the UI
     expect(order.slice(-3)).toEqual(['check-vms', 'check-vms', 'delete-key']);
     await deleteSshKey(page, owned);
     expect(deleteCalls).toBe(1);
+
+    const directory = await mkdtemp(path.join(tmpdir(), 'ssh-key-upload-helper-'));
+    try {
+      const publicKeyFile = path.join(directory, 'key.pub');
+      await writeFile(publicKeyFile, `${publicKey}\n`, { mode: 0o600 });
+      let uploaded: SshKeyIdentity | undefined;
+      const [uploadRequest] = await Promise.all([
+        page.waitForRequest('**/osac.public.v1.Secrets/Create'),
+        createSshKey(
+          page,
+          owned.tenant,
+          owned.name,
+          publicKey,
+          (key) => {
+            order.push('record-key');
+            uploaded = key;
+            return Promise.resolve();
+          },
+          {
+            publicKeyFile,
+            onSubmitting: () => {
+              order.push('pending-key');
+              return Promise.resolve();
+            },
+          },
+        ),
+      ]);
+      expect(uploadRequest.postDataJSON()).toEqual({ public_key: `${publicKey}\n` });
+      expect(uploaded).toEqual(owned);
+      expect(order.slice(-3)).toEqual(['pending-key', 'create-key', 'record-key']);
+      await deleteSshKey(page, owned);
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
 
     project = 'unexpected';
     let wrongProject: SshKeyIdentity | undefined;

@@ -205,6 +205,20 @@ export default defineConfig({
       teardown: flowMode === 'full' ? 'tenant-delete' : undefined,
     },
     {
+      name: 'ssh-key-lifecycle',
+      testDir: genericDir,
+      testMatch: /ssh-key-lifecycle\.spec\.ts$/,
+      workers: 1,
+      retries: 0,
+      use: {
+        ...devices['Desktop Chrome'],
+        trace: 'off',
+        video: 'off',
+        screenshot: 'off',
+        ignoreHTTPSErrors: false,
+      },
+    },
+    {
       name: 'vmaas-full-flow-pre-resource-base',
       testDir: genericDir,
       testMatch: preResourceBaseCreateTestMatch,

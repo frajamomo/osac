@@ -20,10 +20,10 @@ const readSshKeyIdentity = async (
   if (!response.ok()) {
     throw new Error(`SSH-key lookup failed (HTTP ${response.status()}).`);
   }
-  const { object } = (await response.json()) as {
-    object?: { type?: string };
-  };
   const invalidIdentityMessage = 'The Secrets API did not return an SSH-key identity.';
+  const { object } = (await response.json().catch(() => {
+    throw new Error(invalidIdentityMessage);
+  })) as { object?: { type?: string } };
   if (object?.type !== 'SECRET_TYPE_SSH_PUBLIC_KEY') {
     throw new Error(invalidIdentityMessage);
   }
@@ -81,6 +81,7 @@ export const createSshKey = async (
   name: string,
   publicKey: string,
   onCreated: (key: SshKeyIdentity) => Promise<void>,
+  options: { publicKeyFile?: string; onSubmitting?: () => Promise<void> } = {},
 ): Promise<void> => {
   await openMainPageOption(page, 'secrets');
   await expect(page.getByRole(...SecretsPage.title)).toBeVisible();
@@ -89,14 +90,39 @@ export const createSshKey = async (
   await page.getByLabel(...SecretsPage.name).fill(name);
   await page.getByRole(...SecretsPage.next).click();
   await selectOption(page, SecretsPage.secretType, /^SSH public key/);
-  // OSAC-9073: file upload rejects a valid public key with a trailing newline.
-  // Use Enter value, not a CLI/API create; newline-terminated upload remains uncovered.
-  await page.getByRole(...SecretsPage.enterValue).check();
-  await page.getByLabel(...SecretsPage.publicKey).fill(publicKey);
+  if (options.publicKeyFile) {
+    await page.getByRole(...SecretsPage.uploadFile).check();
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole(...SecretsPage.chooseFile).click(),
+    ]);
+    await chooser.setFiles(options.publicKeyFile);
+    await expect(page.getByLabel(...SecretsPage.selectedFile)).not.toHaveValue('');
+  } else {
+    await page.getByRole(...SecretsPage.enterValue).check();
+    const field = page.getByLabel(...SecretsPage.publicKey);
+    await expect(field).toBeVisible();
+    await expect(field).toBeEditable();
+    await field.focus();
+    // Unlike fill(), evaluate arguments are not included in Playwright steps.
+    await field.evaluate((element, value) => {
+      if (!(element instanceof HTMLTextAreaElement) || element.readOnly || element.disabled) {
+        throw new Error('SSH public-key input is not editable.');
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+      if (!descriptor?.set) {
+        throw new Error('SSH public-key input setter is unavailable.');
+      }
+      descriptor.set.call(element, value);
+      element.dispatchEvent(new Event('input', { bubbles: true }));
+      element.dispatchEvent(new Event('change', { bubbles: true }));
+    }, publicKey);
+  }
   await page.getByRole(...SecretsPage.next).click();
   const review = page.getByLabel(...SecretsPage.review);
   await expect(review.getByText(name, { exact: true })).toBeVisible();
   await expect(review.getByText(...SecretsPage.sshType)).toBeVisible();
+  await options.onSubmitting?.();
   const [response] = await Promise.all([
     page.waitForResponse(
       (result) =>

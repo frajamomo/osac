@@ -145,6 +145,42 @@ nearest existing page helper and locator for the feature being tested.
 - Keep feature-specific data with the tests that use it. `extravars.yaml`
   supplies the existing generic resource projects and the VMaaS flows.
 
+## SSH public-key lifecycle
+
+The `ssh-key-lifecycle` project creates its own tenant and a non-admin user,
+then exercises SSH public-key entry, upload, inspection, cancellation and
+deletion through the deployed console. It does not provision a VM or depend
+on the VMaaS flow. It needs provider-admin and Keycloak-admin credentials:
+
+| Variable                                                                     | Purpose                                                                                      |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `OSAC_UI_BASE_URL`                                                           | HTTPS console URL                                                                            |
+| `OSAC_ADMIN_USERNAME`, `OSAC_ADMIN_PASSWORD`                                 | Provider administrator for tenant setup                                                      |
+| `OSAC_STORAGE_E2E_IDP_URL`                                                   | HTTPS Keycloak origin                                                                        |
+| `OSAC_STORAGE_E2E_IDP_ADMIN_USERNAME`, `OSAC_STORAGE_E2E_IDP_ADMIN_PASSWORD` | Keycloak administrator for the disposable user                                               |
+| `OSAC_SSH_KEY_E2E_STATE_DIR`                                                 | Optional existing directory for the recovery journal; defaults to the OS temporary directory |
+
+Both Chromium and Playwright's API client must trust the UI and identity-provider
+certificates. `IGNORE_HTTPS_ERRORS=true` is rejected. Keep credentials out of
+shell history and do not enable Playwright debug logging. Trace, video and
+screenshots are disabled for the project.
+
+After obtaining authorization to create and delete live resources, run from
+`osac-ui/` with the variables configured:
+
+```bash
+pnpm --filter @osac/playwright exec playwright test \
+  --project=ssh-key-lifecycle
+```
+
+The test deletes recorded Secrets and the test user only after verifying their
+identities. It intentionally **retains the tenant**, including its system-created
+resources, and prints the path of a credential-free, mode-`0600` ownership
+journal. If a create or cleanup outcome is uncertain, it retains the affected
+resources too. A worker crash can prevent cleanup altogether. Review the journal
+and live ownership before separately authorizing and performing recovery; never
+delete a resource solely because its name matches.
+
 ## External IP (networking) suite
 
 `src/networking/` covers the tenant External IP management UI: list columns,
