@@ -13,7 +13,7 @@ const secretsApi = '/api/fulfillment/osac.public.v1.Secrets';
 
 class RetryableSshKeyLookupError extends Error {}
 
-const readSshKeyIdentity = async (
+export const readSshKeyIdentity = async (
   response: APIResponse | Response,
   projectName: string,
 ): Promise<SshKeyIdentity> => {
@@ -74,15 +74,55 @@ export const getOwnedSshKey = async (
   }
 };
 
-/** Register a generated public key through the same wizard used by a tenant admin. */
-export const createSshKey = async (
+/** Verify a name has either no visible Secrets or exactly the recorded Secret. */
+export const expectSshKeyNameMatches = async (
   page: Page,
-  tenant: string,
   name: string,
-  publicKey: string,
-  onCreated: (key: SshKeyIdentity) => Promise<void>,
-  options: { publicKeyFile?: string; onSubmitting?: () => Promise<void> } = {},
+  expectedId?: string,
 ): Promise<void> => {
+  const response = await page.request.post(new URL(`${secretsApi}/List`, page.url()).href, {
+    data: { filter: `this.metadata.name == ${JSON.stringify(name)}`, limit: 2 },
+    headers: { 'Connect-Protocol-Version': '1' },
+  });
+  try {
+    if (!response.ok()) {
+      throw new Error(`Secret list verification failed (HTTP ${response.status()}).`);
+    }
+    const body: unknown = await response.json().catch(() => {
+      throw new Error('Secret list verification returned an invalid response.');
+    });
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new Error('Secret list verification returned an invalid response.');
+    }
+    const { items, total, size } = body as {
+      items?: { id?: string }[];
+      total?: number;
+      size?: number;
+    };
+    if (
+      (items !== undefined && !Array.isArray(items)) ||
+      (total !== undefined && (!Number.isInteger(total) || total < 0)) ||
+      (size !== undefined && (!Number.isInteger(size) || size < 0))
+    ) {
+      throw new Error('Secret list verification returned an invalid response.');
+    }
+    const matches = items ?? [];
+    const expectedCount = expectedId ? 1 : 0;
+    if (
+      (total ?? 0) !== expectedCount ||
+      (size ?? 0) !== expectedCount ||
+      matches.length !== expectedCount ||
+      (expectedId && matches[0]?.id !== expectedId)
+    ) {
+      throw new Error('The Secret name does not match the expected recorded identity.');
+    }
+  } finally {
+    await response.dispose();
+  }
+};
+
+/** Open the SSH-key wizard through its data step. */
+export const openSshKeyWizard = async (page: Page, name: string): Promise<string> => {
   await openMainPageOption(page, 'secrets');
   await expect(page.getByRole(...SecretsPage.title)).toBeVisible();
   await page.getByRole(...SecretsPage.create).click();
@@ -90,39 +130,45 @@ export const createSshKey = async (
   await page.getByLabel(...SecretsPage.name).fill(name);
   await page.getByRole(...SecretsPage.next).click();
   await selectOption(page, SecretsPage.secretType, /^SSH public key/);
-  if (options.publicKeyFile) {
-    await page.getByRole(...SecretsPage.uploadFile).check();
-    const [chooser] = await Promise.all([
-      page.waitForEvent('filechooser'),
-      page.getByRole(...SecretsPage.chooseFile).click(),
-    ]);
-    await chooser.setFiles(options.publicKeyFile);
-    await expect(page.getByLabel(...SecretsPage.selectedFile)).not.toHaveValue('');
-  } else {
-    await page.getByRole(...SecretsPage.enterValue).check();
-    const field = page.getByLabel(...SecretsPage.publicKey);
-    await expect(field).toBeVisible();
-    await expect(field).toBeEditable();
-    await field.focus();
-    // Unlike fill(), evaluate arguments are not included in Playwright steps.
-    await field.evaluate((element, value) => {
-      if (!(element instanceof HTMLTextAreaElement) || element.readOnly || element.disabled) {
-        throw new Error('SSH public-key input is not editable.');
-      }
-      const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
-      if (!descriptor?.set) {
-        throw new Error('SSH public-key input setter is unavailable.');
-      }
-      descriptor.set.call(element, value);
-      element.dispatchEvent(new Event('input', { bubbles: true }));
-      element.dispatchEvent(new Event('change', { bubbles: true }));
-    }, publicKey);
-  }
+  return projectName;
+};
+
+/** Enter a key without exposing it in Playwright step arguments. */
+export const enterSshPublicKey = async (page: Page, publicKey: string): Promise<void> => {
+  await page.getByRole(...SecretsPage.enterValue).check();
+  const field = page.getByLabel(...SecretsPage.publicKey);
+  await expect(field).toBeVisible();
+  await expect(field).toBeEditable();
+  await field.focus();
+  // Unlike fill(), evaluate arguments are not included in Playwright steps.
+  await field.evaluate((element, value) => {
+    if (!(element instanceof HTMLTextAreaElement) || element.readOnly || element.disabled) {
+      throw new Error('SSH public-key input is not editable.');
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (!descriptor?.set) {
+      throw new Error('SSH public-key input setter is unavailable.');
+    }
+    descriptor.set.call(element, value);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  }, publicKey);
+};
+
+/** Submit a prepared SSH-key wizard and immediately record its identity. */
+export const submitSshKey = async (
+  page: Page,
+  tenant: string,
+  name: string,
+  projectName: string,
+  onCreated: (key: SshKeyIdentity) => Promise<void>,
+  onSubmitting?: () => Promise<void>,
+): Promise<void> => {
   await page.getByRole(...SecretsPage.next).click();
   const review = page.getByLabel(...SecretsPage.review);
   await expect(review.getByText(name, { exact: true })).toBeVisible();
   await expect(review.getByText(...SecretsPage.sshType)).toBeVisible();
-  await options.onSubmitting?.();
+  await onSubmitting?.();
   const [response] = await Promise.all([
     page.waitForResponse(
       (result) =>
@@ -146,6 +192,30 @@ export const createSshKey = async (
   if (!(await getOwnedSshKey(page, key))) {
     throw new Error('The created SSH key was not persisted.');
   }
+};
+
+/** Register a generated public key through the same wizard used by a tenant admin. */
+export const createSshKey = async (
+  page: Page,
+  tenant: string,
+  name: string,
+  publicKey: string,
+  onCreated: (key: SshKeyIdentity) => Promise<void>,
+  options: { publicKeyFile?: string; onSubmitting?: () => Promise<void> } = {},
+): Promise<void> => {
+  const projectName = await openSshKeyWizard(page, name);
+  if (options.publicKeyFile) {
+    await page.getByRole(...SecretsPage.uploadFile).check();
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser'),
+      page.getByRole(...SecretsPage.chooseFile).click(),
+    ]);
+    await chooser.setFiles(options.publicKeyFile);
+    await expect(page.getByLabel(...SecretsPage.selectedFile)).not.toHaveValue('');
+  } else {
+    await enterSshPublicKey(page, publicKey);
+  }
+  await submitSshKey(page, tenant, name, projectName, onCreated, options.onSubmitting);
 };
 
 /** Fail closed before deleting the key or its tenant if any VM still exists. */

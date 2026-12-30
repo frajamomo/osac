@@ -9,6 +9,7 @@ import {
   type SshKeyIdentity,
   createSshKey,
   deleteSshKey,
+  expectSshKeyNameMatches,
   expectTenantVmsDeleted,
   getOwnedSshKey,
 } from '../../../libs/test-utils/src/secrets.page';
@@ -72,6 +73,30 @@ test('only a typed NotFound means the key is absent', async () => {
   ] as const) {
     await expect(getOwnedSshKey(lookupPage(status, body), owned)).rejects.toThrow();
   }
+});
+
+test('checks the complete matching-name result without exposing Secret contents', async () => {
+  await expect(expectSshKeyNameMatches(lookupPage(200, {}), owned.name)).resolves.toBeUndefined();
+  await expect(
+    expectSshKeyNameMatches(
+      lookupPage(200, { total: 1, size: 1, items: [{ id: owned.id }] }),
+      owned.name,
+      owned.id,
+    ),
+  ).resolves.toBeUndefined();
+  for (const body of [
+    { total: 2, size: 1, items: [{ id: owned.id }] },
+    { total: 1, size: 1, items: [{ id: 'replacement' }] },
+    { total: 1, size: 0, items: [] },
+    { total: 1, size: 1, items: 'invalid' },
+    [],
+    null,
+  ]) {
+    await expect(
+      expectSshKeyNameMatches(lookupPage(200, body), owned.name, owned.id),
+    ).rejects.toThrow();
+  }
+  await expect(expectSshKeyNameMatches(lookupPage(403, {}), owned.name)).rejects.toThrow();
 });
 
 test('retains the cause of an SSH-key network lookup failure', async () => {

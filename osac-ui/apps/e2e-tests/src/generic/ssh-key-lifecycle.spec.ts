@@ -2,11 +2,16 @@ import { type Page, expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 
 import { SshKeyTenantFixture } from './ssh-key-tenant-fixture';
+import { SecretsPage } from '../../../../libs/locators/secrets';
 import {
   type SshKeyIdentity,
   createSshKey,
   deleteSshKey,
+  enterSshPublicKey,
+  expectSshKeyNameMatches,
   getOwnedSshKey,
+  openSshKeyWizard,
+  submitSshKey,
 } from '../../../../libs/test-utils/src/secrets.page';
 import { withGeneratedSshKeyPair } from '../../../../libs/test-utils/src/ssh_key_pair';
 
@@ -110,5 +115,83 @@ test('tenant registers, inspects and deletes SSH public keys', async ({ browser,
     await deleteSshKey(page, uploaded);
     await openSecretRow(page, entered);
     await expect(page.getByRole('link', { name: uploaded.name, exact: true })).toHaveCount(0);
+  });
+});
+
+test('tenant rejects invalid SSH keys and duplicate names', async ({ browser, page }) => {
+  test.setTimeout(600_000);
+  const owned = new SshKeyTenantFixture(browser, page);
+  fixture = owned;
+  await owned.setup();
+
+  await withGeneratedSshKeyPair(async ({ publicKey }) => {
+    const name = `${owned.name}-validation`;
+    await expectSshKeyNameMatches(page, name);
+    const projectName = await openSshKeyWizard(page, name);
+    await page.getByRole(...SecretsPage.next).click();
+    await expect(page.getByText('Secret value is required', { exact: true })).toBeVisible();
+    await expect(page.getByLabel(...SecretsPage.publicKey)).toBeVisible();
+    await expectSshKeyNameMatches(page, name);
+
+    await enterSshPublicKey(page, 'not-an-openssh-public-key');
+    await page.getByRole(...SecretsPage.next).click();
+    const invalid = page.getByText(
+      'Enter a valid OpenSSH public key (ssh-rsa, ssh-ed25519, or ecdsa-sha2-nistp*).',
+      { exact: true },
+    );
+    await expect(invalid).toBeVisible();
+    await expect(page.getByLabel(...SecretsPage.publicKey)).toBeVisible();
+    await expectSshKeyNameMatches(page, name);
+
+    await enterSshPublicKey(page, publicKey);
+    let original: SshKeyIdentity | undefined;
+    await submitSshKey(
+      page,
+      owned.name,
+      name,
+      projectName,
+      async (key) => {
+        await owned.recordSecret(key);
+        original = key;
+      },
+      () => owned.markSecretSubmitting(name),
+    );
+    if (!original) {
+      throw new Error('The original SSH-key identity was not captured.');
+    }
+    await expectSshKeyNameMatches(page, name, original.id);
+
+    await openSshKeyWizard(page, name);
+    await enterSshPublicKey(page, publicKey);
+    await page.getByRole(...SecretsPage.next).click();
+    await expect(
+      page.getByLabel(...SecretsPage.review).getByText(name, { exact: true }),
+    ).toBeVisible();
+    await owned.markSecretSubmitting(name);
+    const [response] = await Promise.all([
+      page.waitForResponse(
+        (result) =>
+          new URL(result.url()).pathname === '/api/fulfillment/osac.public.v1.Secrets/Create' &&
+          result.request().method() === 'POST',
+      ),
+      page.getByRole(...SecretsPage.submit).click(),
+    ]);
+    await owned.resolveDuplicateSecret(response, original);
+    const alert = page.locator('.pf-v6-c-alert').filter({
+      has: page.getByRole('heading', { name: /^Danger alert:/ }),
+    });
+    await expect(alert).toBeVisible();
+    await expect(alert).toHaveClass(/\bpf-m-danger\b/);
+    await expect
+      .soft(
+        alert.getByRole('heading', { name: 'Danger alert: Failed to create secret', exact: true }),
+      )
+      .toBeVisible();
+    await expect(alert.getByText(/already exists/i)).toBeVisible();
+
+    await page.goto('/secrets');
+    await page.reload();
+    await expectSshKeyNameMatches(page, name, original.id);
+    await inspectSecret(page, original, publicKey);
   });
 });

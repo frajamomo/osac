@@ -1,4 +1,10 @@
-import { type Browser, type BrowserContext, type Page, expect } from '@playwright/test';
+import {
+  type Browser,
+  type BrowserContext,
+  type Page,
+  type Response,
+  expect,
+} from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,7 +13,13 @@ import path from 'node:path';
 import { connectPost } from '../../../../libs/test-utils/src/general/connect';
 import { openAndLogin } from '../../../../libs/test-utils/src/general/open_and_login';
 import { openTenantsPage } from '../../../../libs/test-utils/src/main.page';
-import { type SshKeyIdentity, deleteSshKey } from '../../../../libs/test-utils/src/secrets.page';
+import {
+  type SshKeyIdentity,
+  deleteSshKey,
+  expectSshKeyNameMatches,
+  getOwnedSshKey,
+  readSshKeyIdentity,
+} from '../../../../libs/test-utils/src/secrets.page';
 import {
   type TenantIdentity,
   expectTenantNotToExist,
@@ -235,6 +247,39 @@ export class SshKeyTenantFixture {
       key.project !== ''
     ) {
       throw new Error('SSH-key identity does not match the run-owned tenant and project.');
+    }
+    this.secretPending = false;
+    this.pendingSecretName = undefined;
+    await this.record();
+  }
+
+  /** Resolve a duplicate create only after a typed rejection and ownership checks. */
+  async resolveDuplicateSecret(response: Response, original: SshKeyIdentity): Promise<void> {
+    if (
+      !this.secretPending ||
+      this.pendingSecretName !== original.name ||
+      !this.keys.some((key) => key.id === original.id)
+    ) {
+      throw new Error('Duplicate SSH-key ownership is unavailable; retaining resources.');
+    }
+    if (response.ok()) {
+      const created = await readSshKeyIdentity(response, original.projectName);
+      await this.recordSecret(created);
+      throw new Error('The duplicate SSH-key creation unexpectedly succeeded.');
+    }
+    const error: unknown = await response.json().catch(() => null);
+    if (
+      response.status() !== 409 ||
+      !error ||
+      typeof error !== 'object' ||
+      !('code' in error) ||
+      error.code !== 'already_exists'
+    ) {
+      throw new Error('Duplicate SSH-key creation outcome is uncertain; retaining resources.');
+    }
+    await expectSshKeyNameMatches(this.userPage, original.name, original.id);
+    if (!(await getOwnedSshKey(this.userPage, original))) {
+      throw new Error('The original SSH key is unavailable; retaining resources.');
     }
     this.secretPending = false;
     this.pendingSecretName = undefined;

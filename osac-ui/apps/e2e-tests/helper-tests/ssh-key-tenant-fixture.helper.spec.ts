@@ -1,4 +1,4 @@
-import { type Browser, type Page, expect, test } from '@playwright/test';
+import { type Browser, type Page, type Response, expect, test } from '@playwright/test';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -77,6 +77,106 @@ test('a replaced tenant prevents cleanup of recorded keys', async () => {
     expect(calls.map((url) => new URL(url).pathname)).toEqual([
       '/api/fulfillment/osac.private.v1.Tenants/Get',
     ]);
+  } finally {
+    if (oldDirectory === undefined) {
+      delete process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
+    } else {
+      process.env.OSAC_SSH_KEY_E2E_STATE_DIR = oldDirectory;
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('duplicate creation is resolved only with a typed rejection and verified identity', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'ssh-ui-fixture-helper-'));
+  const oldDirectory = process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
+  process.env.OSAC_SSH_KEY_E2E_STATE_DIR = directory;
+  try {
+    let listBody: unknown;
+    let getBody: unknown;
+    const page = {
+      url: () => 'https://ui.example.test/',
+      request: {
+        post: (url: string) =>
+          Promise.resolve({
+            ok: () => true,
+            status: () => 200,
+            json: () => Promise.resolve(url.endsWith('/List') ? listBody : getBody),
+            dispose: () => Promise.resolve(),
+          }),
+      },
+    } as unknown as Page;
+    const fixture = new SshKeyTenantFixture(browser, page);
+    Object.assign(fixture, {
+      tenant: { id: fixture.name, creationTimestamp: '2026-01-01T00:00:00Z' },
+    });
+    const original = {
+      id: 'original',
+      name: 'run-key',
+      tenant: fixture.name,
+      project: '',
+      projectName: 'Root',
+      creationTimestamp: '2026-01-01T00:00:00Z',
+    };
+    const object = {
+      id: original.id,
+      type: 'SECRET_TYPE_SSH_PUBLIC_KEY',
+      metadata: {
+        name: original.name,
+        tenant: original.tenant,
+        project: original.project,
+        creationTimestamp: original.creationTimestamp,
+      },
+    };
+    await fixture.markSecretSubmitting(original.name);
+    await fixture.recordSecret(original);
+    await fixture.markSecretSubmitting(original.name);
+    const rejected = (status: number, body: unknown) =>
+      ({ ok: () => false, status: () => status, json: () => Promise.resolve(body) }) as Response;
+
+    listBody = { total: 1, size: 1, items: [{ id: original.id }] };
+    getBody = { object };
+    for (const response of [
+      rejected(500, {}),
+      rejected(409, {}),
+      rejected(403, { code: 'already_exists' }),
+    ]) {
+      await expect(fixture.resolveDuplicateSecret(response, original)).rejects.toThrow('uncertain');
+    }
+    listBody = { total: 2, size: 2, items: [{ id: original.id }, { id: 'unexpected' }] };
+    await expect(
+      fixture.resolveDuplicateSecret(rejected(409, { code: 'already_exists' }), original),
+    ).rejects.toThrow();
+    listBody = { total: 1, size: 1, items: [{ id: original.id }] };
+    getBody = {
+      object: { ...object, metadata: { ...object.metadata, creationTimestamp: 'changed' } },
+    };
+    await expect(
+      fixture.resolveDuplicateSecret(rejected(409, { code: 'already_exists' }), original),
+    ).rejects.toThrow();
+    expect(JSON.parse(await readFile(fixture.journal, 'utf8'))).toMatchObject({
+      secretPending: true,
+    });
+
+    getBody = { object };
+    await fixture.resolveDuplicateSecret(rejected(409, { code: 'already_exists' }), original);
+    expect(JSON.parse(await readFile(fixture.journal, 'utf8'))).toMatchObject({
+      secretPending: false,
+    });
+
+    await fixture.markSecretSubmitting(original.name);
+    const created = { ...object, id: 'unexpected-created' };
+    const success = {
+      ok: () => true,
+      json: () => Promise.resolve({ object: created }),
+    } as Response;
+    await expect(fixture.resolveDuplicateSecret(success, original)).rejects.toThrow(
+      'unexpectedly succeeded',
+    );
+    expect(JSON.parse(await readFile(fixture.journal, 'utf8'))).toMatchObject({
+      secretPending: false,
+      keys: [{ id: original.id }, { id: created.id }],
+    });
   } finally {
     if (oldDirectory === undefined) {
       delete process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
