@@ -14,7 +14,9 @@ import { connectPost } from '../../../../libs/test-utils/src/general/connect';
 import { openAndLogin } from '../../../../libs/test-utils/src/general/open_and_login';
 import { openTenantsPage } from '../../../../libs/test-utils/src/main.page';
 import {
+  type SecretIdentity,
   type SshKeyIdentity,
+  deleteOpaqueSecret,
   deleteSshKey,
   expectSshKeyNameMatches,
   getOwnedSshKey,
@@ -61,6 +63,7 @@ export class SshKeyTenantFixture {
   private userLoginStarted = false;
   private osacUser?: OsacUser;
   private keys: SshKeyIdentity[] = [];
+  private opaqueSecrets: SecretIdentity[] = [];
   private secretPending = false;
   private pendingSecretName?: string;
   private adminContext?: BrowserContext;
@@ -82,6 +85,7 @@ export class SshKeyTenantFixture {
       userLoginStarted: this.userLoginStarted,
       osacUser: this.osacUser,
       keys: this.keys,
+      opaqueSecrets: this.opaqueSecrets,
       secretPending: this.secretPending,
       pendingSecretName: this.pendingSecretName,
       tenantRetained: true,
@@ -237,8 +241,11 @@ export class SshKeyTenantFixture {
     await this.record();
   }
 
-  async recordSecret(key: SshKeyIdentity): Promise<void> {
-    this.keys.push(key);
+  private async recordOwnedSecret(
+    key: SecretIdentity,
+    collection: SecretIdentity[],
+  ): Promise<void> {
+    collection.push(key);
     await this.record();
     if (
       !this.secretPending ||
@@ -246,11 +253,19 @@ export class SshKeyTenantFixture {
       key.tenant !== this.tenant?.id ||
       key.project !== ''
     ) {
-      throw new Error('SSH-key identity does not match the run-owned tenant and project.');
+      throw new Error('Secret identity does not match the run-owned tenant and project.');
     }
     this.secretPending = false;
     this.pendingSecretName = undefined;
     await this.record();
+  }
+
+  async recordSecret(key: SshKeyIdentity): Promise<void> {
+    await this.recordOwnedSecret(key, this.keys);
+  }
+
+  async recordOpaqueSecret(secret: SecretIdentity): Promise<void> {
+    await this.recordOwnedSecret(secret, this.opaqueSecrets);
   }
 
   /** Resolve a duplicate create only after a typed rejection and ownership checks. */
@@ -294,6 +309,9 @@ export class SshKeyTenantFixture {
       return;
     }
     await this.verifyTenant();
+    for (const secret of [...this.opaqueSecrets].reverse()) {
+      await deleteOpaqueSecret(this.userPage, secret);
+    }
     for (const key of [...this.keys].reverse()) {
       await deleteSshKey(this.userPage, key);
     }

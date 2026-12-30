@@ -1,4 +1,4 @@
-import { type Page, expect, test } from '@playwright/test';
+import { type APIResponse, type Page, expect, test } from '@playwright/test';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,10 +8,13 @@ import path from 'node:path';
 import {
   type SshKeyIdentity,
   createSshKey,
+  deleteOpaqueSecret,
   deleteSshKey,
   expectSshKeyNameMatches,
   expectTenantVmsDeleted,
+  getOwnedOpaqueSecret,
   getOwnedSshKey,
+  readOpaqueSecretIdentity,
 } from '../../../libs/test-utils/src/secrets.page';
 
 const owned: SshKeyIdentity = {
@@ -72,6 +75,51 @@ test('only a typed NotFound means the key is absent', async () => {
     [200, {}],
   ] as const) {
     await expect(getOwnedSshKey(lookupPage(status, body), owned)).rejects.toThrow();
+  }
+});
+
+test('opaque Secret identity and cleanup reject replacements and other Secret types', async () => {
+  const opaque = { ...object, type: 'SECRET_TYPE_OPAQUE', data: { example: 'ignored' } };
+  await expect(
+    readOpaqueSecretIdentity(
+      apiResponse(200, { object: opaque }) as unknown as APIResponse,
+      'Root',
+    ),
+  ).resolves.toEqual(owned);
+  await expect(getOwnedOpaqueSecret(lookupPage(200, { object: opaque }), owned)).resolves.toEqual(
+    owned,
+  );
+  await expect(getOwnedSshKey(lookupPage(200, { object: opaque }), owned)).rejects.toThrow();
+  await expect(
+    readOpaqueSecretIdentity(apiResponse(200, { object }) as unknown as APIResponse, 'Root'),
+  ).rejects.toThrow();
+  await expect(
+    getOwnedOpaqueSecret(lookupPage(404, { code: 'not_found' }), owned),
+  ).resolves.toBeUndefined();
+
+  for (const replacement of [
+    object,
+    { ...opaque, id: 'replacement' },
+    { ...opaque, metadata: { ...opaque.metadata, tenant: 'other-tenant' } },
+    { ...opaque, metadata: { ...opaque.metadata, creationTimestamp: '2026-02-01T00:00:00Z' } },
+  ]) {
+    const calls: string[] = [];
+    const page = {
+      url: () => 'http://example.test/secrets',
+      request: {
+        post: (url: string) => {
+          calls.push(url);
+          return Promise.resolve(
+            apiResponse(200, url.includes('ComputeInstances') ? {} : { object: replacement }),
+          );
+        },
+      },
+    } as unknown as Page;
+    await expect(deleteOpaqueSecret(page, owned)).rejects.toThrow();
+    expect(calls.map((url) => new URL(url).pathname)).toEqual([
+      '/api/fulfillment/osac.public.v1.ComputeInstances/List',
+      '/api/fulfillment/osac.public.v1.Secrets/Get',
+    ]);
   }
 });
 
@@ -150,13 +198,15 @@ test('cleanup is a safe no-op for an already deleted key', async () => {
   ]);
 });
 
-test('creates through Enter value, persists identity, and deletes through the UI after VM removal', async ({
+test('creates SSH keys and deletes owned SSH and opaque Secrets after VM removal', async ({
   browser,
 }) => {
   let present = false;
   let vmPresent = true;
   let deleteCalls = 0;
   let project = '';
+  let secretType = object.type;
+  let replaceOpaqueBeforeConfirm = false;
   let transientLookups = 0;
   let retriedLookups = 0;
   const order: string[] = [];
@@ -180,7 +230,7 @@ test('creates through Enter value, persists identity, and deletes through the UI
       response.end(
         JSON.stringify(
           present
-            ? { object: { ...object, metadata: { ...object.metadata, project } } }
+            ? { object: { ...object, type: secretType, metadata: { ...object.metadata, project } } }
             : { code: 'not_found' },
         ),
       );
@@ -250,8 +300,12 @@ test('creates through Enter value, persists identity, and deletes through the UI
       </script>`,
     }),
   );
-  await page.route('**/secrets/secret-owned', (route) =>
-    route.fulfill({
+  await page.route('**/secrets/secret-owned', (route) => {
+    if (replaceOpaqueBeforeConfirm) {
+      secretType = 'SECRET_TYPE_SSH_PUBLIC_KEY';
+      replaceOpaqueBeforeConfirm = false;
+    }
+    return route.fulfill({
       contentType: 'text/html',
       body: `<h1>${owned.name}</h1>
       <button onclick="document.getElementById('dialog').hidden=false">Delete</button>
@@ -260,8 +314,8 @@ test('creates through Enter value, persists identity, and deletes through the UI
         await fetch('/api/fulfillment/osac.public.v1.Secrets/Delete', { method: 'POST', body: JSON.stringify({ id: 'secret-owned' }) }).then(response => response.json());
         history.pushState({}, '', '/secrets');
       };</script>`,
-    }),
-  );
+    });
+  });
   try {
     await page.goto('/secrets');
     let recorded: SshKeyIdentity | undefined;
@@ -318,6 +372,20 @@ test('creates through Enter value, persists identity, and deletes through the UI
       await rm(directory, { force: true, recursive: true });
     }
 
+    secretType = 'SECRET_TYPE_OPAQUE';
+    present = true;
+    await deleteOpaqueSecret(page, owned);
+    expect(deleteCalls).toBe(3);
+    expect(await getOwnedOpaqueSecret(page, owned)).toBeUndefined();
+
+    present = true;
+    secretType = 'SECRET_TYPE_OPAQUE';
+    replaceOpaqueBeforeConfirm = true;
+    await expect(deleteOpaqueSecret(page, owned)).rejects.toThrow();
+    expect(deleteCalls).toBe(3);
+
+    await page.goto('/secrets');
+    secretType = 'SECRET_TYPE_SSH_PUBLIC_KEY';
     project = 'unexpected';
     let wrongProject: SshKeyIdentity | undefined;
     await expect(

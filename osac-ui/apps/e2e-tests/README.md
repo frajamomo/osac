@@ -149,7 +149,8 @@ nearest existing page helper and locator for the feature being tested.
 
 Each `ssh-key-lifecycle` test creates its own tenant and non-admin user. The
 project exercises SSH public-key entry, upload, inspection, cancellation,
-deletion, validation and duplicate-name rejection through the deployed console.
+deletion, validation, duplicate-name rejection and Secret type filtering through
+the deployed console.
 It does not provision a VM or depend on the VMaaS flow. It needs provider-admin
 and Keycloak-admin credentials:
 
@@ -177,7 +178,7 @@ pnpm --filter @osac/playwright exec playwright test \
 Each test deletes recorded Secrets and its user only after verifying their
 identities. It intentionally **retains the tenant**, including its system-created
 resources, and prints the path of a credential-free, mode-`0600` ownership
-journal. Running both tests therefore retains two tenants and journals. If a
+journal. Running all three tests therefore retains three tenants and journals. If a
 create or cleanup outcome is uncertain, it retains the affected
 resources too. A worker crash can prevent cleanup altogether. Review the journal
 and live ownership before separately authorizing and performing recovery; never

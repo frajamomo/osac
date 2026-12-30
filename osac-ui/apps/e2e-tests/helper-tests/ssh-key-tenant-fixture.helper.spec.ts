@@ -87,6 +87,54 @@ test('a replaced tenant prevents cleanup of recorded keys', async () => {
   }
 });
 
+test('opaque Secret identity is journaled before validating ownership', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'ssh-ui-fixture-helper-'));
+  const oldDirectory = process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
+  process.env.OSAC_SSH_KEY_E2E_STATE_DIR = directory;
+  try {
+    const fixture = new SshKeyTenantFixture(browser, userPage);
+    Object.assign(fixture, {
+      tenant: { id: fixture.name, creationTimestamp: '2026-01-01T00:00:00Z' },
+    });
+    const secret = {
+      id: 'opaque-owned',
+      name: 'run-opaque',
+      tenant: fixture.name,
+      project: '',
+      projectName: 'Root',
+      creationTimestamp: '2026-01-01T00:00:00Z',
+    };
+    await fixture.markSecretSubmitting(secret.name);
+    await fixture.recordOpaqueSecret(secret);
+    expect(JSON.parse(await readFile(fixture.journal, 'utf8'))).toMatchObject({
+      secretPending: false,
+      opaqueSecrets: [secret],
+    });
+
+    await fixture.markSecretSubmitting('second-opaque');
+    await expect(
+      fixture.recordOpaqueSecret({
+        ...secret,
+        id: 'wrong-tenant',
+        name: 'second-opaque',
+        tenant: 'other',
+      }),
+    ).rejects.toThrow('does not match');
+    expect(JSON.parse(await readFile(fixture.journal, 'utf8'))).toMatchObject({
+      secretPending: true,
+      opaqueSecrets: [secret, { id: 'wrong-tenant' }],
+    });
+    await expect(fixture.cleanup()).rejects.toThrow('creation outcome is uncertain');
+  } finally {
+    if (oldDirectory === undefined) {
+      delete process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
+    } else {
+      process.env.OSAC_SSH_KEY_E2E_STATE_DIR = oldDirectory;
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('duplicate creation is resolved only with a typed rejection and verified identity', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'ssh-ui-fixture-helper-'));
   const oldDirectory = process.env.OSAC_SSH_KEY_E2E_STATE_DIR;

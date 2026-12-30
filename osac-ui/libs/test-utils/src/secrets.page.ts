@@ -5,26 +5,31 @@ import { openMainPageOption } from './main.page';
 import { type ResourceIdentity, parseResourceIdentity } from './resource_identity';
 import { SecretsPage } from '../../locators/secrets';
 
-export interface SshKeyIdentity extends ResourceIdentity {
+export interface SecretIdentity extends ResourceIdentity {
   projectName: string;
 }
 
+export type SshKeyIdentity = SecretIdentity;
+
+type SecretType = 'SECRET_TYPE_SSH_PUBLIC_KEY' | 'SECRET_TYPE_OPAQUE';
+
 const secretsApi = '/api/fulfillment/osac.public.v1.Secrets';
 
-class RetryableSshKeyLookupError extends Error {}
+class RetryableSecretLookupError extends Error {}
 
-export const readSshKeyIdentity = async (
+const readSecretIdentity = async (
   response: APIResponse | Response,
   projectName: string,
-): Promise<SshKeyIdentity> => {
+  type: SecretType,
+): Promise<SecretIdentity> => {
   if (!response.ok()) {
-    throw new Error(`SSH-key lookup failed (HTTP ${response.status()}).`);
+    throw new Error(`Secret lookup failed (HTTP ${response.status()}).`);
   }
-  const invalidIdentityMessage = 'The Secrets API did not return an SSH-key identity.';
+  const invalidIdentityMessage = 'The Secrets API did not return the expected Secret identity.';
   const { object } = (await response.json().catch(() => {
     throw new Error(invalidIdentityMessage);
   })) as { object?: { type?: string } };
-  if (object?.type !== 'SECRET_TYPE_SSH_PUBLIC_KEY') {
+  if (object?.type !== type) {
     throw new Error(invalidIdentityMessage);
   }
   // Never retain the Secret's data in run state or diagnostics.
@@ -34,23 +39,30 @@ export const readSshKeyIdentity = async (
   };
 };
 
-export const getOwnedSshKey = async (
+export const readSshKeyIdentity = (response: APIResponse | Response, projectName: string) =>
+  readSecretIdentity(response, projectName, 'SECRET_TYPE_SSH_PUBLIC_KEY');
+
+export const readOpaqueSecretIdentity = (response: APIResponse | Response, projectName: string) =>
+  readSecretIdentity(response, projectName, 'SECRET_TYPE_OPAQUE');
+
+const getOwnedSecret = async (
   page: Page,
-  owned: SshKeyIdentity,
-): Promise<SshKeyIdentity | undefined> => {
+  owned: SecretIdentity,
+  type: SecretType,
+): Promise<SecretIdentity | undefined> => {
   const response = await page.request
     .post(new URL(`${secretsApi}/Get`, page.url()).href, {
       data: { id: owned.id },
       headers: { 'Connect-Protocol-Version': '1' },
     })
     .catch((error: unknown) => {
-      throw new RetryableSshKeyLookupError('SSH-key lookup failed due to a network error.', {
+      throw new RetryableSecretLookupError('Secret lookup failed due to a network error.', {
         cause: error,
       });
     });
   try {
     if (response.status() >= 500 && response.status() < 600) {
-      throw new RetryableSshKeyLookupError(`SSH-key lookup failed (HTTP ${response.status()}).`);
+      throw new RetryableSecretLookupError(`Secret lookup failed (HTTP ${response.status()}).`);
     }
     if (response.status() === 404) {
       const body = (await response.json()) as { code?: string };
@@ -58,7 +70,7 @@ export const getOwnedSshKey = async (
         return undefined;
       }
     }
-    const current = await readSshKeyIdentity(response, owned.projectName);
+    const current = await readSecretIdentity(response, owned.projectName, type);
     if (
       current.id !== owned.id ||
       current.name !== owned.name ||
@@ -66,13 +78,19 @@ export const getOwnedSshKey = async (
       current.project !== owned.project ||
       current.creationTimestamp !== owned.creationTimestamp
     ) {
-      throw new Error('The SSH key does not match the Secret created by this run.');
+      throw new Error('The Secret does not match the one created by this run.');
     }
     return current;
   } finally {
     await response.dispose();
   }
 };
+
+export const getOwnedSshKey = (page: Page, owned: SshKeyIdentity) =>
+  getOwnedSecret(page, owned, 'SECRET_TYPE_SSH_PUBLIC_KEY');
+
+export const getOwnedOpaqueSecret = (page: Page, owned: SecretIdentity) =>
+  getOwnedSecret(page, owned, 'SECRET_TYPE_OPAQUE');
 
 /** Verify a name has either no visible Secrets or exactly the recorded Secret. */
 export const expectSshKeyNameMatches = async (
@@ -252,14 +270,15 @@ export const expectTenantVmsDeleted = async (page: Page, tenant: string): Promis
   }
 };
 
-/** UI deletion by recorded ID, never by a potentially reused name. */
-export const deleteSshKey = async (
+/** UI deletion by recorded ID and type, never by a potentially reused name. */
+const deleteSecret = async (
   page: Page,
-  owned: SshKeyIdentity,
-  timeout = 60_000,
+  owned: SecretIdentity,
+  type: SecretType,
+  timeout: number,
 ): Promise<void> => {
   await expectTenantVmsDeleted(page, owned.tenant);
-  if (!(await getOwnedSshKey(page, owned))) {
+  if (!(await getOwnedSecret(page, owned, type))) {
     return;
   }
   await page.goto(`/secrets/${encodeURIComponent(owned.id)}`);
@@ -271,8 +290,8 @@ export const deleteSshKey = async (
   });
   await expect(dialog).toBeVisible();
   // Recheck immediately before the destructive UI action.
-  if (!(await getOwnedSshKey(page, owned))) {
-    throw new Error('The SSH key disappeared before UI deletion; retry cleanup.');
+  if (!(await getOwnedSecret(page, owned, type))) {
+    throw new Error('The Secret disappeared before UI deletion; retry cleanup.');
   }
   await expectTenantVmsDeleted(page, owned.tenant);
   const [response] = await Promise.all([
@@ -284,23 +303,23 @@ export const deleteSshKey = async (
     dialog.getByRole(...SecretsPage.delete).click(),
   ]);
   if (!response.ok()) {
-    throw new Error(`SSH-key deletion failed (HTTP ${response.status()}).`);
+    throw new Error(`Secret deletion failed (HTTP ${response.status()}).`);
   }
   await expect(page).toHaveURL((url) => url.pathname === '/secrets');
   await expect
     .poll(
       async () => {
         try {
-          return await getOwnedSshKey(page, owned);
+          return await getOwnedSecret(page, owned, type);
         } catch (error) {
-          if (error instanceof RetryableSshKeyLookupError) {
+          if (error instanceof RetryableSecretLookupError) {
             return error.message;
           }
           throw error;
         }
       },
       {
-        message: 'Wait for the run-owned SSH key to be deleted',
+        message: 'Wait for the run-owned Secret to be deleted',
         timeout,
         intervals: [500, 1_000, 2_000],
       },
@@ -310,3 +329,9 @@ export const deleteSshKey = async (
   await expect(page.getByRole(...SecretsPage.title)).toBeVisible();
   await expect(page.getByRole('link', { name: owned.name, exact: true })).toHaveCount(0);
 };
+
+export const deleteSshKey = (page: Page, owned: SshKeyIdentity, timeout = 60_000) =>
+  deleteSecret(page, owned, 'SECRET_TYPE_SSH_PUBLIC_KEY', timeout);
+
+export const deleteOpaqueSecret = (page: Page, owned: SecretIdentity, timeout = 60_000) =>
+  deleteSecret(page, owned, 'SECRET_TYPE_OPAQUE', timeout);
