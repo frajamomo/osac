@@ -1,10 +1,23 @@
 import { type Page, expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 
+import { requireHttpsForBrowser } from './ssh-key-https-only';
+import {
+  inspectSecretListResponse,
+  matchesSecretList,
+  selectIsolationInstanceType,
+  verifySecretApiIsolation,
+} from './ssh-key-isolation';
 import { SshKeyTenantFixture } from './ssh-key-tenant-fixture';
 import { SecretsPage } from '../../../../libs/locators/secrets';
+import { VmCreatePage } from '../../../../libs/locators/vms';
+import {
+  launchCatalogItem,
+  openCatalogItemDetails,
+} from '../../../../libs/test-utils/src/catalog.page';
 import { selectOption } from '../../../../libs/test-utils/src/general/form_controls';
-import { openMainPageOption } from '../../../../libs/test-utils/src/main.page';
+import { logout, openAndLogin } from '../../../../libs/test-utils/src/general/open_and_login';
+import { openCatalogPage, openMainPageOption } from '../../../../libs/test-utils/src/main.page';
 import {
   type SshKeyIdentity,
   createSshKey,
@@ -15,16 +28,31 @@ import {
   getOwnedSshKey,
   openSshKeyWizard,
   readOpaqueSecretIdentity,
+  readSshKeyIdentity,
   submitSshKey,
 } from '../../../../libs/test-utils/src/secrets.page';
 import { withGeneratedSshKeyPair } from '../../../../libs/test-utils/src/ssh_key_pair';
 
 let fixture: SshKeyTenantFixture | undefined;
+let isolationFixtures: SshKeyTenantFixture[] = [];
 
 test.afterEach(async () => {
   test.setTimeout(420_000);
-  await fixture?.cleanup();
-  fixture = undefined;
+  try {
+    const results = await Promise.allSettled([
+      ...(fixture ? [fixture.cleanup()] : []),
+      ...isolationFixtures.map((owned) => owned.cleanup()),
+    ]);
+    const failures = results.flatMap((result) =>
+      result.status === 'rejected' ? [result.reason as unknown] : [],
+    );
+    if (failures.length) {
+      throw new AggregateError(failures, 'SSH-key cleanup failed.');
+    }
+  } finally {
+    fixture = undefined;
+    isolationFixtures = [];
+  }
 });
 
 const openSecretRow = async (page: Page, key: SshKeyIdentity) => {
@@ -303,5 +331,179 @@ test('tenant filters Secrets by SSH public key type', async ({ browser, page }) 
     await page.getByRole(...SecretsPage.clearSshTypeFilter).click();
     await expect(sshRow).toBeVisible();
     await expect(opaqueRow).toBeVisible();
+  });
+});
+
+test('tenant cannot see another tenant SSH key', async ({ browser, page }) => {
+  test.setTimeout(1_200_000);
+  const catalog = process.env.OSAC_SSH_KEY_E2E_CATALOG ?? '';
+  const image = process.env.OSAC_SSH_KEY_E2E_IMAGE ?? '';
+  const instanceType = process.env.OSAC_SSH_KEY_E2E_INSTANCE_TYPE ?? '';
+  const tier = process.env.OSAC_SSH_KEY_E2E_STORAGE_TIER ?? '';
+  if (!catalog || !image || !instanceType || !tier) {
+    throw new Error(
+      'Tenant isolation requires an existing VM catalog item and wizard prerequisites.',
+    );
+  }
+  await requireHttpsForBrowser(page);
+  const ownedA = new SshKeyTenantFixture(browser, page, true);
+  const ownedB = new SshKeyTenantFixture(browser, page, true);
+  isolationFixtures = [ownedA, ownedB];
+  // The selector filters by project name. Match the names across tenants so
+  // project filtering alone cannot hide the other tenant's key.
+  const project = `${ownedA.name}-project`;
+
+  const createKey = async (owned: SshKeyTenantFixture, project: string, publicKey: string) => {
+    const name = `${owned.name}-ssh`;
+    await expectSshKeyNameMatches(page, name);
+    await openMainPageOption(page, 'secrets');
+    await page.getByRole(...SecretsPage.create).click();
+    const projectName = await selectOption(page, SecretsPage.project, project, 0, true);
+    await page.getByLabel(...SecretsPage.name).fill(name);
+    await page.getByRole(...SecretsPage.next).click();
+    await selectOption(page, SecretsPage.secretType, /^SSH public key/);
+    await enterSshPublicKey(page, publicKey);
+    await page.getByRole(...SecretsPage.next).click();
+    await owned.markSecretSubmitting(name, project);
+    const [response] = await Promise.all([
+      page.waitForResponse(
+        (result) =>
+          new URL(result.url()).pathname === '/api/fulfillment/osac.public.v1.Secrets/Create' &&
+          result.request().method() === 'POST',
+      ),
+      page.getByRole(...SecretsPage.submit).click(),
+    ]);
+    const key = await readSshKeyIdentity(response, projectName);
+    await owned.recordSecret(key);
+    if (!(await getOwnedSshKey(page, key))) {
+      throw new Error('Created SSH key is unavailable.');
+    }
+    return key;
+  };
+
+  const listResponse = (filter: string) =>
+    page.waitForResponse((response) => matchesSecretList(response, filter), { timeout: 30_000 });
+
+  await withGeneratedSshKeyPair(async ({ publicKey: keyA }) => {
+    await withGeneratedSshKeyPair(async ({ publicKey: keyB }) => {
+      const credentialsA = await ownedA.setup();
+      await ownedA.setupProject(project);
+      await logout(page);
+      await openAndLogin(page, '/', credentialsA.username, credentialsA.password, 'tenant_user');
+      const secretA = await createKey(ownedA, project, keyA);
+      await page.goto('/secrets');
+      await expect(page.getByRole('link', { name: secretA.name, exact: true })).toBeVisible();
+      await logout(page);
+
+      const credentialsB = await ownedB.setup();
+      await ownedB.setupProject(project);
+      await logout(page);
+      await openAndLogin(page, '/', credentialsB.username, credentialsB.password, 'tenant_user');
+      const secretB = await createKey(ownedB, project, keyB);
+      const hidden = { ...secretA, publicKey: keyA };
+      await verifySecretApiIsolation(page, hidden, secretB);
+
+      await page.goto('/secrets');
+      await expect(page.getByRole(...SecretsPage.title)).toBeVisible();
+      const clear = page.getByRole('button', { name: 'Clear all filters', exact: true });
+      if (await clear.isVisible()) {
+        await clear.click();
+      }
+      await expect(page.getByRole('link', { name: secretB.name, exact: true })).toBeVisible();
+      const [unfiltered] = await Promise.all([listResponse(''), page.reload()]);
+      await inspectSecretListResponse(unfiltered, hidden, secretB);
+      await expect
+        .poll(() => page.getByRole('link', { name: secretB.name, exact: true }).isVisible(), {
+          message: 'Wait for the tenant positive control',
+        })
+        .toBe(true);
+      if ((await page.getByRole('link', { name: secretA.name, exact: true }).count()) !== 0) {
+        throw new Error('Secret-list isolation check failed or is inconclusive.');
+      }
+      const searchFilter = `this.metadata.name.contains(${JSON.stringify(secretA.name)})`;
+      const applySearch = async () => {
+        await page.getByRole('textbox', { name: 'Search secrets' }).fill(secretA.name);
+        await expect
+          .poll(
+            () =>
+              page.evaluate(
+                (name) => new URL(window.location.href).searchParams.get('search') === name,
+                secretA.name,
+              ),
+            { message: 'The Secret search filter was not applied.', timeout: 10_000 },
+          )
+          .toBe(true);
+      };
+      const [searched] = await Promise.all([listResponse(searchFilter), applySearch()]);
+      await inspectSecretListResponse(searched, hidden);
+      await expect(
+        page.getByRole('heading', { name: 'No secrets match your filters', exact: true }),
+      ).toBeVisible();
+      if ((await page.getByRole('link', { name: secretA.name, exact: true }).count()) !== 0) {
+        throw new Error('Secret-list isolation check failed.');
+      }
+
+      await openCatalogPage(page);
+      await openCatalogItemDetails(page, catalog);
+      await launchCatalogItem(page, catalog);
+      await selectOption(page, VmCreatePage.project, project, 0, true);
+      await page.locator(...VmCreatePage.vmName).fill(`${ownedB.name}-cancelled`);
+      await page.getByRole(...VmCreatePage.next).click();
+      if (await page.locator(...VmCreatePage.diskImage).isEnabled()) {
+        const linux = page
+          .getByRole('radiogroup', { name: 'Select guest operating system' })
+          .locator('.pf-v6-c-card')
+          .filter({ hasText: 'Linux-based guest operating systems' });
+        await linux.locator('label.pf-v6-c-radio__label').click();
+        await selectOption(page, VmCreatePage.diskImage, image, 0, true);
+      }
+      await selectIsolationInstanceType(page, instanceType);
+      await page.getByRole(...VmCreatePage.next).click();
+      await page.locator(...VmCreatePage.bootDisk).fill('20');
+      await selectOption(page, VmCreatePage.bootStorageTier, tier, 0, true);
+      await page.getByRole(...VmCreatePage.next).click();
+      await expect(page.locator(...VmCreatePage.useTenantDefaultNetwork)).toBeChecked();
+      const selectorFilter = `this.metadata.project == ${JSON.stringify(project)} && this.type == 6`;
+      const [selector] = await Promise.all([
+        listResponse(selectorFilter),
+        page.getByRole(...VmCreatePage.next).click(),
+      ]);
+      await inspectSecretListResponse(selector, hidden, secretB);
+      await page.locator(...VmCreatePage.sshPublicKey).click();
+      const ownOption = page.getByRole('option', { name: secretB.name, exact: true });
+      await expect(ownOption).toBeVisible();
+      await expect(ownOption).toBeEnabled();
+      if ((await page.getByRole('option', { name: secretA.name, exact: true }).count()) !== 0) {
+        throw new Error('Secret-selector isolation check failed or is inconclusive.');
+      }
+      await ownOption.click();
+      await expect(page.locator(...VmCreatePage.sshPublicKey)).toContainText(secretB.name);
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' });
+      await expect(discard).toBeVisible();
+      await discard.getByRole('button', { name: 'Discard and close' }).click();
+      await expect(page).not.toHaveURL(/\/launch$/);
+
+      await logout(page);
+      await openAndLogin(page, '/', credentialsA.username, credentialsA.password, 'tenant_user');
+      if (!(await getOwnedSshKey(page, secretA))) {
+        throw new Error('The original key is unavailable.');
+      }
+      await page.goto(`/secrets/${encodeURIComponent(secretA.id)}`);
+      await expect(page.getByRole('heading', { name: secretA.name, exact: true })).toBeVisible();
+      await page.getByRole('button', { name: 'Reveal values', exact: true }).click();
+      const matches = await page
+        .getByLabel('Secret value for public_key', { exact: true })
+        .evaluate(
+          (element, expected) =>
+            element instanceof HTMLTextAreaElement &&
+            element.value.replace(/\r?\n$/, '') === expected.replace(/\r?\n$/, ''),
+          keyA,
+        );
+      if (!matches) {
+        throw new Error('The original key changed or is unavailable.');
+      }
+      await page.getByRole('button', { name: 'Hide values', exact: true }).click();
+    });
   });
 });

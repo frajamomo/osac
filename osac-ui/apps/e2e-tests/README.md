@@ -147,12 +147,36 @@ nearest existing page helper and locator for the feature being tested.
 
 ## SSH public-key lifecycle
 
-Each `ssh-key-lifecycle` test creates its own tenant and non-admin user. The
+Each of the first three `ssh-key-lifecycle` tests creates its own tenant and non-admin user. The
 project exercises SSH public-key entry, upload, inspection, cancellation,
-deletion, validation, duplicate-name rejection and Secret type filtering through
-the deployed console.
-It does not provision a VM or depend on the VMaaS flow. It needs provider-admin
-and Keycloak-admin credentials:
+deletion, validation, duplicate-name rejection, Secret type filtering and
+cross-tenant key visibility through the deployed console. The visibility case
+creates two tenants and users with matching project names. It checks that each
+tenant's key is visible to its owner, but tenant A's key is not shown in tenant
+B's list or VM selector. Tenant B's own key must be selectable; the wizard is
+then canceled without creating a VM. The UI checks cover the first result page.
+As tenant B, the case also checks every page of the unfiltered public Secret API
+list and requires a non-disclosing `NotFound` when getting A's Secret by ID.
+These checks exercise the deployed UI proxy and API under the tenant session;
+they do not establish authorization for other identities or API operations.
+The API offers no atomic pagination snapshot; the test rejects duplicate or
+inconsistent pages and requires two scans to return the same IDs, but concurrent
+changes can still limit the evidence.
+The suite needs provider-admin and Keycloak-admin credentials:
+
+The isolation case's Chromium page interceptor blocks the tested HTTP
+navigations and redirects; it is not a browser-wide egress policy and does not
+verify the deployed proxy's OIDC connections. Before running it, independently
+verify the exact running proxy deployment and
+all replicas: identify the running image and effective settings; ensure
+`OIDC_TLS_INSECURE` is not `1` and the proxy trusts the IdP's certificate; verify
+that the actual issuer, discovery, token and logout endpoints and their redirect
+chains use verified HTTPS. Verify controls preventing a later redirect downgrade,
+not just the endpoints observed once. Include any brokered IdP in the review.
+Record the deployment-specific evidence without credentials, tokens, keys or
+internal endpoints. A local helper test or HTTPS UI URL is not that evidence.
+If the evidence is incomplete, a live run exposes credentials to the risk of an
+HTTP redirect and requires an explicit, informed decision to accept that risk.
 
 | Variable                                                                     | Purpose                                                                                      |
 | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
@@ -161,24 +185,29 @@ and Keycloak-admin credentials:
 | `OSAC_STORAGE_E2E_IDP_URL`                                                   | HTTPS Keycloak origin                                                                        |
 | `OSAC_STORAGE_E2E_IDP_ADMIN_USERNAME`, `OSAC_STORAGE_E2E_IDP_ADMIN_PASSWORD` | Keycloak administrator for the disposable user                                               |
 | `OSAC_SSH_KEY_E2E_STATE_DIR`                                                 | Optional existing directory for the recovery journal; defaults to the OS temporary directory |
+| `OSAC_SSH_KEY_E2E_CATALOG`                                                   | Existing accessible Linux VM catalog item for the isolation case                             |
+| `OSAC_SSH_KEY_E2E_IMAGE`, `OSAC_SSH_KEY_E2E_INSTANCE_TYPE`                   | Available disk image and instance type for reaching the VM access step                       |
+| `OSAC_SSH_KEY_E2E_STORAGE_TIER`                                              | Available boot storage tier for reaching the VM access step                                  |
 
 Both Chromium and Playwright's API client must trust the UI and identity-provider
 certificates. `IGNORE_HTTPS_ERRORS=true` is rejected. Keep credentials out of
 shell history and do not enable Playwright debug logging. Trace, video and
 screenshots are disabled for the project.
 
-After obtaining authorization to create and delete live resources, run from
-`osac-ui/` with the variables configured:
+After obtaining authorization to create and delete live resources, run the
+first three cases from `osac-ui/` with the variables configured:
 
 ```bash
 pnpm --filter @osac/playwright exec playwright test \
-  --project=ssh-key-lifecycle
+  --project=ssh-key-lifecycle \
+  --grep-invert 'tenant cannot see another tenant SSH key'
 ```
 
-Each test deletes recorded Secrets and its user only after verifying their
-identities. It intentionally **retains the tenant**, including its system-created
-resources, and prints the path of a credential-free, mode-`0600` ownership
-journal. Running all three tests therefore retains three tenants and journals. If a
+The first three tests delete recorded Secrets and their users only after verifying
+their identities, and retain their tenants. The isolation case **retains both
+tenants, projects, memberships, users and Secrets**, even after success. Each
+fixture prints the path of its credential-free, mode-`0600` ownership journal.
+Running all four tests therefore retains five tenants and journals. If a
 create or cleanup outcome is uncertain, it retains the affected
 resources too. A worker crash can prevent cleanup altogether. Review the journal
 and live ownership before separately authorizing and performing recovery; never

@@ -151,6 +151,22 @@ describe('SecretListPage', () => {
     expect(screen.getByRole('button', { name: 'Clear all filters' })).toBeInTheDocument();
   });
 
+  it('sends a name filter after entering a search', async () => {
+    const { transport, getListFilter } = createTransport();
+    const { user } = renderWithProviders(<SecretListPage />, {
+      transport,
+      session: { role: 'tenant-admin' },
+    });
+
+    await screen.findByRole('link', { name: 'pull-creds' });
+    await user.type(screen.getByRole('textbox', { name: 'Search secrets' }), 'tenant-a-key');
+
+    await waitFor(() => {
+      expect(getListFilter()).toBe('this.metadata.name.contains("tenant-a-key")');
+      expect(screen.getByRole('heading', { name: 'No secrets match your filters' })).toBeVisible();
+    });
+  });
+
   it('clears search and project filters together', async () => {
     const { transport, getListFilter } = createTransport();
     const { user } = renderWithProviders(<SecretListPage />, {

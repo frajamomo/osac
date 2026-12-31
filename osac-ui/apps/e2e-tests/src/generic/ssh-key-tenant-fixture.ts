@@ -10,9 +10,14 @@ import { rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { requireHttpsForBrowser } from './ssh-key-https-only';
 import { connectPost } from '../../../../libs/test-utils/src/general/connect';
 import { openAndLogin } from '../../../../libs/test-utils/src/general/open_and_login';
 import { openTenantsPage } from '../../../../libs/test-utils/src/main.page';
+import {
+  type ResourceIdentity,
+  parseResourceIdentity,
+} from '../../../../libs/test-utils/src/resource_identity';
 import {
   type SecretIdentity,
   type SshKeyIdentity,
@@ -30,7 +35,11 @@ import {
   submitTenantAndReadIdentity,
 } from '../../../../libs/test-utils/src/tenants.page';
 import { readOwnedTenant } from '../shared/vm_tenant_setup';
-import { type OwnedStorageUser, StorageIdentityProvider } from '../vmaas/storage/storage_identity';
+import {
+  type OwnedStorageUser,
+  StorageIdentityProvider,
+  type StorageUserCredentials,
+} from '../vmaas/storage/storage_identity';
 
 const privateUsers = '/api/fulfillment/osac.private.v1.Users';
 const cleanupTimeout = 300_000;
@@ -50,6 +59,14 @@ interface OsacUserRecord {
   status?: { keycloakUserId?: string };
 }
 
+interface ProjectOperation {
+  service: 'Projects' | 'ProjectMemberships';
+  name: string;
+  state: 'create-pending' | 'created';
+  id?: string;
+  identity?: ResourceIdentity;
+}
+
 /** Owns the test identities and Secrets; the tenant is deliberately retained. */
 export class SshKeyTenantFixture {
   readonly name = `ssh-ui-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -66,6 +83,8 @@ export class SshKeyTenantFixture {
   private opaqueSecrets: SecretIdentity[] = [];
   private secretPending = false;
   private pendingSecretName?: string;
+  private pendingSecretProject = '';
+  private projectOperations: ProjectOperation[] = [];
   private adminContext?: BrowserContext;
   private adminPage?: Page;
   private identityProvider?: StorageIdentityProvider;
@@ -74,6 +93,7 @@ export class SshKeyTenantFixture {
   constructor(
     private readonly browser: Browser,
     private readonly userPage: Page,
+    private readonly retainDependencies = false,
   ) {}
 
   private async record(): Promise<void> {
@@ -88,7 +108,10 @@ export class SshKeyTenantFixture {
       opaqueSecrets: this.opaqueSecrets,
       secretPending: this.secretPending,
       pendingSecretName: this.pendingSecretName,
+      pendingSecretProject: this.pendingSecretProject,
+      projectOperations: this.projectOperations,
       tenantRetained: true,
+      retainDependencies: this.retainDependencies,
     });
     if (!this.journalCreated) {
       await writeFile(this.journal, contents, { mode: 0o600, flag: 'wx' });
@@ -163,7 +186,7 @@ export class SshKeyTenantFixture {
     await this.record();
   }
 
-  async setup(): Promise<void> {
+  async setup(): Promise<StorageUserCredentials> {
     const baseURL = process.env.OSAC_UI_BASE_URL ?? '';
     const adminUsername = process.env.OSAC_ADMIN_USERNAME ?? '';
     const adminPassword = process.env.OSAC_ADMIN_PASSWORD ?? '';
@@ -199,6 +222,9 @@ export class SshKeyTenantFixture {
     await this.record();
     this.adminContext = await this.browser.newContext({ baseURL, ignoreHTTPSErrors: false });
     this.adminPage = await this.adminContext.newPage();
+    if (this.retainDependencies) {
+      await requireHttpsForBrowser(this.adminPage);
+    }
     await openAndLogin(this.adminPage, '/', adminUsername, adminPassword, 'admin');
     await openTenantsPage(this.adminPage);
     await expectTenantNotToExist(this.adminPage, this.name);
@@ -230,14 +256,116 @@ export class SshKeyTenantFixture {
       'tenant_user',
     );
     await this.captureOsacUser();
+    return credentials;
   }
 
-  async markSecretSubmitting(name: string): Promise<void> {
+  /** Create and retain a named project and membership for this run's user. */
+  async setupProject(name: string): Promise<void> {
+    await this.verifyTenant();
+    if (!this.adminPage || !this.tenant || !this.osacUser || !this.retainDependencies) {
+      throw new Error('Project setup requires a retained, owned tenant and user.');
+    }
+    const page = this.adminPage;
+    const tenant = this.tenant.id;
+    const user = this.osacUser.id;
+    const api = '/api/fulfillment/osac.private.v1';
+    const create = async (
+      service: ProjectOperation['service'],
+      operationName: string,
+      project: string,
+      spec: object,
+    ): Promise<ResourceIdentity> => {
+      await this.verifyTenant();
+      const operation: ProjectOperation = { service, name: operationName, state: 'create-pending' };
+      this.projectOperations.push(operation);
+      await this.record();
+      const result = await connectPost<{ object?: unknown }>(page, `${api}.${service}/Create`, {
+        object: { metadata: { name: operationName, tenant, project }, spec },
+      });
+      const object = result.object as { id?: unknown } | undefined;
+      if (typeof object?.id !== 'string' || !object.id) {
+        throw new Error('Project setup returned no identifiable resource; retaining dependencies.');
+      }
+      operation.id = object.id;
+      await this.record();
+      const identity = parseResourceIdentity(
+        result.object,
+        'Project setup returned invalid identity.',
+      );
+      if (
+        identity.name !== operationName ||
+        identity.tenant !== tenant ||
+        identity.project !== project
+      ) {
+        throw new Error('Project setup identity mismatch; retaining dependencies.');
+      }
+      operation.identity = identity;
+      operation.state = 'created';
+      await this.record();
+      return identity;
+    };
+    const checkIdentity = (object: unknown, expected: ResourceIdentity): void => {
+      const current = parseResourceIdentity(object, 'Project setup returned invalid identity.');
+      if (
+        current.id !== expected.id ||
+        current.name !== expected.name ||
+        current.tenant !== expected.tenant ||
+        current.project !== expected.project ||
+        current.creationTimestamp !== expected.creationTimestamp
+      ) {
+        throw new Error('Project setup identity changed; retaining dependencies.');
+      }
+    };
+    const project = await create('Projects', name, '', {});
+    await expect
+      .poll(
+        async () => {
+          const result = await connectPost<{ object?: { status?: { state?: string } } }>(
+            page,
+            `${api}.Projects/Get`,
+            { id: project.id },
+          );
+          checkIdentity(result.object, project);
+          return result.object?.status?.state === 'PROJECT_STATE_ACTIVE';
+        },
+        { timeout: 120_000, intervals: [1_000, 2_000, 5_000] },
+      )
+      .toBe(true);
+    const membership = await create('ProjectMemberships', `${name}-member`, name, {
+      role: 'PROJECT_MEMBERSHIP_ROLE_MANAGER',
+      users: [{ id: user }],
+    });
+    await expect
+      .poll(
+        async () => {
+          const result = await connectPost<{
+            object?: {
+              status?: { state?: string; users?: { id?: string }[] };
+              spec?: { users?: { id?: string }[] };
+            };
+          }>(page, `${api}.ProjectMemberships/Get`, { id: membership.id });
+          checkIdentity(result.object, membership);
+          return (
+            result.object?.status?.state === 'PROJECT_MEMBERSHIP_STATE_READY' &&
+            !!result.object.spec?.users?.some((member) => member.id === user) &&
+            !!result.object.status.users?.some((member) => member.id === user)
+          );
+        },
+        { timeout: 120_000, intervals: [1_000, 2_000, 5_000] },
+      )
+      .toBe(true);
+  }
+
+  async markSecretSubmitting(name: string, project = ''): Promise<void> {
     if (this.secretPending) {
       throw new Error('A previous SSH-key creation is still pending.');
     }
+    if (project && !this.retainDependencies) {
+      throw new Error('Named-project Secrets require dependency retention.');
+    }
     this.secretPending = true;
     this.pendingSecretName = name;
+    this.pendingSecretProject = project;
     await this.record();
   }
 
@@ -251,12 +379,13 @@ export class SshKeyTenantFixture {
       !this.secretPending ||
       key.name !== this.pendingSecretName ||
       key.tenant !== this.tenant?.id ||
-      key.project !== ''
+      key.project !== this.pendingSecretProject
     ) {
       throw new Error('Secret identity does not match the run-owned tenant and project.');
     }
     this.secretPending = false;
     this.pendingSecretName = undefined;
+    this.pendingSecretProject = '';
     await this.record();
   }
 
@@ -298,10 +427,14 @@ export class SshKeyTenantFixture {
     }
     this.secretPending = false;
     this.pendingSecretName = undefined;
+    this.pendingSecretProject = '';
     await this.record();
   }
 
   private async cleanupOwned(): Promise<void> {
+    if (this.retainDependencies) {
+      return;
+    }
     if (this.tenantPending || this.secretPending) {
       throw new Error('A creation outcome is uncertain; retaining user and tenant.');
     }

@@ -8,6 +8,98 @@ import { SshKeyTenantFixture } from '../src/generic/ssh-key-tenant-fixture';
 const browser = {} as Browser;
 const userPage = {} as Page;
 
+for (const loseMembershipResponse of [false, true]) {
+  test(`named-project setup retains dependencies when membership ${loseMembershipResponse ? 'is uncertain' : 'succeeds'}`, async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'ssh-ui-project-helper-'));
+    const oldDirectory = process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
+    process.env.OSAC_SSH_KEY_E2E_STATE_DIR = directory;
+    try {
+      const fixture = new SshKeyTenantFixture(browser, userPage, true);
+      const calls: string[] = [];
+      const objects = new Map<string, object>();
+      const adminPage = {
+        url: () => 'https://ui.example.test/',
+        request: {
+          post: () =>
+            Promise.resolve({
+              ok: () => true,
+              json: () =>
+                Promise.resolve({
+                  object: {
+                    id: fixture.name,
+                    metadata: { creationTimestamp: '2026-01-01T00:00:00Z' },
+                  },
+                }),
+              dispose: () => Promise.resolve(),
+            }),
+        },
+        evaluate: (
+          _fn: unknown,
+          args: { url: string; request: { object?: object; id?: string } },
+        ) => {
+          calls.push(args.url);
+          if (args.url.endsWith('ProjectMemberships/Create') && loseMembershipResponse) {
+            throw new Error('Simulated lost response');
+          }
+          if (args.url.endsWith('/Create')) {
+            const membership = args.url.includes('ProjectMemberships');
+            const id = membership ? 'membership-id' : 'project-id';
+            const input = args.request.object as { metadata: object; spec: object };
+            const object = {
+              ...input,
+              id,
+              metadata: { ...input.metadata, creationTimestamp: '2026-01-01T00:00:00Z' },
+              status: {
+                state: membership ? 'PROJECT_MEMBERSHIP_STATE_READY' : 'PROJECT_STATE_ACTIVE',
+                ...(membership ? { users: [{ id: 'owned-user' }] } : {}),
+              },
+            };
+            objects.set(id, object);
+            return Promise.resolve({ status: 200, body: JSON.stringify({ object }) });
+          }
+          return Promise.resolve({
+            status: 200,
+            body: JSON.stringify({ object: objects.get(args.request.id ?? '') }),
+          });
+        },
+      } as unknown as Page;
+      Object.assign(fixture, {
+        tenant: { id: fixture.name, creationTimestamp: '2026-01-01T00:00:00Z' },
+        osacUser: { id: 'owned-user' },
+        adminPage,
+      });
+      if (loseMembershipResponse) {
+        await expect(fixture.setupProject('project-a')).rejects.toThrow('Simulated lost response');
+      } else {
+        await fixture.setupProject('project-a');
+      }
+      await fixture.markSecretSubmitting('key-a', 'project-a');
+      await fixture.cleanup();
+      const journal: unknown = JSON.parse(await readFile(fixture.journal, 'utf8'));
+      expect(journal).toMatchObject({
+        tenantRetained: true,
+        retainDependencies: true,
+        pendingSecretProject: 'project-a',
+        projectOperations: [
+          { service: 'Projects', state: 'created', id: 'project-id' },
+          {
+            service: 'ProjectMemberships',
+            state: loseMembershipResponse ? 'create-pending' : 'created',
+          },
+        ],
+      });
+      expect(calls.every((call) => !call.endsWith('/Delete'))).toBe(true);
+    } finally {
+      if (oldDirectory === undefined) {
+        delete process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
+      } else {
+        process.env.OSAC_SSH_KEY_E2E_STATE_DIR = oldDirectory;
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+}
+
 test('uncertain creation retains resources and a private recovery journal', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'ssh-ui-fixture-helper-'));
   const oldDirectory = process.env.OSAC_SSH_KEY_E2E_STATE_DIR;
